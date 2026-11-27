@@ -28,7 +28,12 @@
  *   GET  /v2/board/:id/feed                список активных сообщений
  *   GET  /v2/board/:id/blob/:cid           байты конверта
  *   GET  /stats                            агрегированная статистика
+ *   GET  /health                           состояние хранилища для мониторинга
  *   POST /track/download                   счётчик кликов «скачать» на лендинге
+ *
+ * Здоровье хранилища (KV-ключ health): cron дважды в час закрепляет и тут же
+ * снимает пробный конверт — проверяется ровно то, что нужно сообщениям.
+ * Отказ при настоящей публикации записывается сразу, не дожидаясь пробы.
  */
 
 const CORS_HEADERS = {
@@ -59,6 +64,14 @@ class HttpError extends Error {
     super(code);
     this.status = status;
     this.code = code;
+  }
+}
+
+/** Хранилище не приняло файл; reason — короткий код причины для мониторинга. */
+class StorageError extends Error {
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
   }
 }
 
@@ -95,6 +108,11 @@ export default {
         return await handleStats(env);
       }
 
+      if (request.method === 'GET' && path === '/health') {
+        await limit(env.READ_LIMITER, `read:${ip}`);
+        return await handleHealth(env);
+      }
+
       if (request.method === 'POST' && path === '/track/download') {
         await limit(env.PUBLISH_LIMITER, `track:${ip}`);
         ctx.waitUntil(incrementStats(env, ['downloads']));
@@ -112,7 +130,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(sweepExpired(env));
+    ctx.waitUntil(Promise.allSettled([sweepExpired(env), probeStorage(env)]));
   },
 };
 
@@ -146,7 +164,7 @@ async function handlePublish(request, env, ctx, url, id) {
   const now = Date.now();
   const expiresAt = now + ttl * 1000;
 
-  const { cid, storage } = await storeEnvelope(env, buf, expiresAt);
+  const { cid, storage } = await storeEnvelope(env, ctx, buf, expiresAt);
 
   await env.SPOON_KV.put(`blob:${cid}`, buf, { expirationTtl: ttl + 60 });
   if (storage === 'ipfs') {
@@ -175,14 +193,18 @@ async function handlePublish(request, env, ctx, url, id) {
  * Закрепить конверт в IPFS; если не вышло — принять в запасном режиме,
  * когда единственная копия лежит в KV relay.
  */
-async function storeEnvelope(env, buf, expiresAt) {
+async function storeEnvelope(env, ctx, buf, expiresAt) {
+  let reason = 'no_key';
   if (env.PINATA_JWT) {
     try {
       return { cid: await pinToIpfs(env, buf, expiresAt), storage: 'ipfs' };
     } catch (error) {
-      console.error('ipfs unavailable, storing on relay only');
+      reason = error.reason || 'pin_error';
+      console.error('ipfs unavailable, storing on relay only:', reason);
     }
   }
+  // Мониторинг узнаёт об отказе сразу, не дожидаясь очередной пробы
+  ctx.waitUntil(recordHealth(env, 'fail', reason));
 
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
   const hex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -253,12 +275,12 @@ function pinataGateway(env) {
   return env.PINATA_GATEWAY || 'https://gateway.pinata.cloud';
 }
 
-async function pinToIpfs(env, buf, expiresAt) {
+async function pinToIpfs(env, buf, expiresAt, name = 'message.bin') {
   const form = new FormData();
-  form.append('file', new Blob([buf], { type: 'application/octet-stream' }), 'message.bin');
+  form.append('file', new Blob([buf], { type: 'application/octet-stream' }), name);
   form.append(
     'pinataMetadata',
-    JSON.stringify({ name: 'message.bin', keyvalues: { expires_at: String(expiresAt) } }),
+    JSON.stringify({ name, keyvalues: { expires_at: String(expiresAt) } }),
   );
 
   let response;
@@ -270,20 +292,84 @@ async function pinToIpfs(env, buf, expiresAt) {
       signal: AbortSignal.timeout(PIN_TIMEOUT_MS),
     });
   } catch (error) {
-    console.error('pin failed', error && error.message);
-    throw new HttpError(502, 'storage_error');
+    throw new StorageError(error && error.name === 'TimeoutError' ? 'pin_timeout' : 'pin_network');
   }
 
   if (!response.ok) {
-    console.error('pin rejected', response.status);
-    throw new HttpError(502, 'storage_error');
+    throw new StorageError(`pin_http_${response.status}`);
   }
 
-  const data = await response.json();
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    throw new StorageError('pin_bad_response');
+  }
   if (!data.IpfsHash || !CID_RE.test(data.IpfsHash)) {
-    throw new HttpError(502, 'storage_error');
+    throw new StorageError('pin_bad_response');
   }
   return data.IpfsHash;
+}
+
+// ── Здоровье хранилища ───────────────────────────────────────
+
+/** Записать состояние хранилища; since — с какого момента оно такое. */
+async function recordHealth(env, storage, detail) {
+  const previous = (await env.SPOON_KV.get('health', 'json')) || {};
+  const now = Date.now();
+  await env.SPOON_KV.put(
+    'health',
+    JSON.stringify({
+      storage,
+      detail,
+      checked_at: now,
+      since: previous.storage === storage && previous.since ? previous.since : now,
+    }),
+  );
+}
+
+/** Cron: закрепить и сразу снять пробный конверт — того же вида, что сообщения. */
+async function probeStorage(env) {
+  if (!env.PINATA_JWT) return recordHealth(env, 'fail', 'no_key');
+
+  const probe = new Uint8Array(MIN_BLOB_BYTES + 32);
+  crypto.getRandomValues(probe);
+  probe.set(MAGIC, 0);
+  probe[MAGIC.length] = 0;
+
+  let cid;
+  try {
+    cid = await pinToIpfs(env, probe.buffer, Date.now(), 'healthcheck.bin');
+  } catch (error) {
+    return recordHealth(env, 'fail', error.reason || 'pin_error');
+  }
+
+  // Не удалось снять сразу — оставляем маркер, уборка доделает
+  if (!(await unpin(env, cid))) {
+    await env.SPOON_KV.put(`pin:${cid}`, '1', { metadata: { e: Date.now() } });
+  }
+  return recordHealth(env, 'ok', '');
+}
+
+async function handleHealth(env) {
+  const [health, stats] = await Promise.all([
+    env.SPOON_KV.get('health', 'json'),
+    env.SPOON_KV.get('stats', 'json'),
+  ]);
+
+  return json(
+    {
+      relay: 'ok',
+      storage: (health && health.storage) || 'unknown',
+      detail: (health && health.detail) || '',
+      checked_at: (health && health.checked_at) || 0,
+      since: (health && health.since) || 0,
+      relay_only: (stats && stats.relay_only) || 0,
+      now: Date.now(),
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 }
 
 async function fetchFromIpfs(env, cid) {

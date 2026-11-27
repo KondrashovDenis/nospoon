@@ -59,6 +59,16 @@ wrangler secret put PINATA_JWT   # Pinata key with pinFileToIPFS + unpin
 wrangler deploy
 ```
 
+### Monitoring
+
+Twice an hour the relay pins and immediately unpins a probe envelope — the same kind of binary file a message is — and records the result. A failed real upload is recorded right away.
+
+```
+GET /health → {"relay":"ok","storage":"ok|fail|unknown","detail":"pin_http_403","checked_at":…,"relay_only":0,"now":…}
+```
+
+`ops/monitor/nospoon-monitor.py` polls `/health` (systemd timer, every 5 minutes) and sends a Telegram message on a state change: relay unreachable, storage rejecting uploads, probe not updating, messages accepted in fallback mode, and recovery. It holds no secrets — messages go through the host's existing notifier script.
+
 ## Local codec usage
 
 ```bash

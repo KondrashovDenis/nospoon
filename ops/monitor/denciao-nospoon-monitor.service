@@ -1,0 +1,11 @@
+[Unit]
+Description=NoSpoon relay monitor (one-shot check)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=denciao
+Group=denciao
+WorkingDirectory=/home/denciao
+ExecStart=/usr/bin/python3 /home/denciao/denciao-watchdog/bin/denciao-nospoon-monitor.py
