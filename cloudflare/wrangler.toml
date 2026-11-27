@@ -1,7 +1,31 @@
 name = "spoon-messenger-relay"
 main = "worker.js"
-compatibility_date = "2024-01-01"
+compatibility_date = "2026-03-01"
+
+# Секрет задаётся отдельно: wrangler secret put PINATA_JWT
 
 [[kv_namespaces]]
 binding = "SPOON_KV"
 id = "bd4941674ea747a29f490e7c16bd07b6"
+
+# Публикации и счётчик скачиваний: 20 запросов в минуту с одного IP
+[[ratelimits]]
+name = "PUBLISH_LIMITER"
+namespace_id = "2301"
+
+  [ratelimits.simple]
+  limit = 20
+  period = 60
+
+# Чтение ленты, сообщений и статистики: 240 запросов в минуту с одного IP
+[[ratelimits]]
+name = "READ_LIMITER"
+namespace_id = "2302"
+
+  [ratelimits.simple]
+  limit = 240
+  period = 60
+
+# Раз в час снимаем с пина файлы истёкших сообщений
+[triggers]
+crons = ["17 * * * *"]

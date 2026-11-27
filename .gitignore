@@ -16,3 +16,8 @@ NOTES_*.md
 VT323/
 VT323.zip
 Web Art/
+
+# Wrangler local state and secrets
+.wrangler/
+.dev.vars
+node_modules/
