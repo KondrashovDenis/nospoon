@@ -48,6 +48,7 @@ GET  /stats                            aggregate counters
 
 - `:id` is a 32-hex hash of the board key; the relay never sees the key.
 - The relay pins envelopes to IPFS via Pinata, keeps a copy in KV until expiry, and unpins expired files on an hourly cron.
+- **Fallback:** if Pinata is unreachable, rejects the upload, or no key is set, the message is still accepted and lives only in the relay's KV until it expires. Such entries have `"storage": "relay"` and an id starting with `kv` instead of a CID; `/stats` counts them as `relay_only`. Sending never depends on the third-party storage.
 - Limits: 64 KB per message, TTL 60 s – 7 d, rate limits per IP.
 
 Deploy:

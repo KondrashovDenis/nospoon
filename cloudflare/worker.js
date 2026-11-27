@@ -8,6 +8,12 @@
  * Срок жизни считает relay по своим часам: по истечении запись исчезает
  * из KV, а файл снимается с пина в IPFS.
  *
+ * Запасной режим: если Pinata недоступна, отказала в загрузке или ключ не
+ * задан, сообщение всё равно принимается и живёт только в KV до истечения
+ * срока (storage: "relay", идентификатор "kv…" вместо CID). Отправка не
+ * зависит от стороннего хранилища; счётчик relay_only в /stats показывает,
+ * сколько раз это случилось.
+ *
  * KV (SPOON_KV):
  *   board:<id>  — JSON [{cid, published_at, expires_at}], живёт до истечения последнего сообщения
  *   blob:<cid>  — зашифрованный конверт, живёт до expires_at
@@ -38,6 +44,8 @@ const MIN_TTL_SECONDS = 60;
 const MAX_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_ENTRIES_PER_BOARD = 100;
 const SWEEP_BATCH = 15; // unpin за один запуск cron — с запасом до лимита подзапросов
+const RELAY_ONLY_PREFIX = 'kv'; // идентификатор сообщения, которого нет в IPFS
+const PIN_TIMEOUT_MS = 12000;
 
 const BOARD_ID_RE = /^[0-9a-f]{32}$/;
 const CID_RE = /^[A-Za-z0-9]{32,80}$/;
@@ -89,7 +97,7 @@ export default {
 
       if (request.method === 'POST' && path === '/track/download') {
         await limit(env.PUBLISH_LIMITER, `track:${ip}`);
-        ctx.waitUntil(incrementStats(env, 'downloads'));
+        ctx.waitUntil(incrementStats(env, ['downloads']));
         return json({ success: true });
       }
 
@@ -135,30 +143,50 @@ async function handlePublish(request, env, ctx, url, id) {
   const head = new Uint8Array(buf, 0, MAGIC.length);
   if (!MAGIC.every((b, i) => head[i] === b)) throw new HttpError(400, 'bad_envelope');
 
-  if (!env.PINATA_JWT) throw new HttpError(503, 'storage_not_configured');
-
   const now = Date.now();
   const expiresAt = now + ttl * 1000;
 
-  const cid = await pinToIpfs(env, buf, expiresAt);
+  const { cid, storage } = await storeEnvelope(env, buf, expiresAt);
 
   await env.SPOON_KV.put(`blob:${cid}`, buf, { expirationTtl: ttl + 60 });
-  await env.SPOON_KV.put(`pin:${cid}`, '1', { metadata: { e: expiresAt } });
+  if (storage === 'ipfs') {
+    await env.SPOON_KV.put(`pin:${cid}`, '1', { metadata: { e: expiresAt } });
+  }
 
   const key = `board:${id}`;
   const existing = (await env.SPOON_KV.get(key, 'json')) || [];
   const active = existing.filter((e) => e.expires_at > now && e.cid !== cid);
-  const updated = [{ cid, published_at: now, expires_at: expiresAt }, ...active]
-    .slice(0, MAX_ENTRIES_PER_BOARD);
+  const entry = { cid, published_at: now, expires_at: expiresAt, storage };
+  const updated = [entry, ...active].slice(0, MAX_ENTRIES_PER_BOARD);
   const lastExpiry = Math.max(...updated.map((e) => e.expires_at));
 
   await env.SPOON_KV.put(key, JSON.stringify(updated), {
     expirationTtl: Math.max(60, Math.ceil((lastExpiry - now) / 1000) + 60),
   });
 
-  ctx.waitUntil(incrementStats(env, 'total_messages'));
+  ctx.waitUntil(
+    incrementStats(env, storage === 'ipfs' ? ['total_messages'] : ['total_messages', 'relay_only']),
+  );
 
-  return json({ success: true, cid, published_at: now, expires_at: expiresAt });
+  return json({ success: true, ...entry });
+}
+
+/**
+ * Закрепить конверт в IPFS; если не вышло — принять в запасном режиме,
+ * когда единственная копия лежит в KV relay.
+ */
+async function storeEnvelope(env, buf, expiresAt) {
+  if (env.PINATA_JWT) {
+    try {
+      return { cid: await pinToIpfs(env, buf, expiresAt), storage: 'ipfs' };
+    } catch (error) {
+      console.error('ipfs unavailable, storing on relay only');
+    }
+  }
+
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
+  const hex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+  return { cid: `${RELAY_ONLY_PREFIX}${hex.slice(0, 44)}`, storage: 'relay' };
 }
 
 async function activeEntries(env, id) {
@@ -178,10 +206,15 @@ async function handleBlob(env, id, cid) {
   // Отдаём только то, что числится в активной ленте этой доски:
   // истёкшее сообщение через relay не скачать, даже зная CID.
   const entries = await activeEntries(env, id);
-  if (!entries.some((e) => e.cid === cid)) throw new HttpError(404, 'not_found');
+  const entry = entries.find((e) => e.cid === cid);
+  if (!entry) throw new HttpError(404, 'not_found');
 
   let buf = await env.SPOON_KV.get(`blob:${cid}`, 'arrayBuffer');
-  if (!buf) buf = await fetchFromIpfs(env, cid);
+  // Копии в KV нет (не успела разойтись по регионам) — берём из IPFS,
+  // если сообщение там есть
+  if (!buf && entry.storage !== 'relay' && !cid.startsWith(RELAY_ONLY_PREFIX)) {
+    buf = await fetchFromIpfs(env, cid);
+  }
   if (!buf) throw new HttpError(502, 'storage_error');
 
   return new Response(buf, {
@@ -202,6 +235,7 @@ async function handleStats(env) {
       total_messages: stats.total_messages || 0,
       boards: list.keys.length,
       downloads: stats.downloads || 0,
+      relay_only: stats.relay_only || 0,
       updated_at: Date.now(),
     },
     200,
@@ -233,7 +267,7 @@ async function pinToIpfs(env, buf, expiresAt) {
       method: 'POST',
       headers: { Authorization: `Bearer ${env.PINATA_JWT}` },
       body: form,
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(PIN_TIMEOUT_MS),
     });
   } catch (error) {
     console.error('pin failed', error && error.message);
@@ -310,9 +344,11 @@ async function sweepExpired(env) {
 
 // ── Служебное ────────────────────────────────────────────────
 
-async function incrementStats(env, field) {
+async function incrementStats(env, fields) {
   const stats = (await env.SPOON_KV.get('stats', 'json')) || {};
-  stats[field] = (stats[field] || 0) + 1;
+  for (const field of fields) {
+    stats[field] = (stats[field] || 0) + 1;
+  }
   await env.SPOON_KV.put('stats', JSON.stringify(stats));
 }
 
